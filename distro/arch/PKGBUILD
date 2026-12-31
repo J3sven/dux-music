@@ -1,0 +1,67 @@
+# Maintainer: local fork build
+pkgname=dux-music-custom-git
+pkgver=0.2.0.r0.g00000000
+pkgrel=1
+pkgdesc='Music player for local libraries, YouTube Music and Navidrome, Subsonic and Jellyfin servers (custom patched fork)'
+arch=('x86_64' 'aarch64')
+url='https://github.com/duxlabs-dev/dux-music'
+license=('MIT' 'Apache-2.0' 'BSD-3-Clause' 'LGPL-2.1-only' 'OFL-1.1' 'Unlicense')
+depends=('glibc' 'hicolor-icon-theme' 'dux-qt-runtime')
+makedepends=('git' 'go')
+optdepends=(
+  'mpv: more formats, crossfade, speed, equalizer, several outputs'
+  'ffmpeg: loudness measurement and lyrics timing'
+  'yt-dlp: YouTube Music tracks that will not stream directly'
+  'deno: lets yt-dlp read the YouTube player'
+  'pipewire-audio: several outputs and equalizer'
+  'wireplumber: system volume and several outputs'
+  'pipewire-pulse: sound without mpv'
+  'org.freedesktop.secrets: saving server passwords and sign-ins'
+  'cast-helper: casting to Chromecast, DLNA and Sonos devices'
+  'qt6-imageformats: WebP covers and artist pictures'
+  'noto-fonts-cjk: Chinese, Japanese and Korean titles'
+  'xdg-utils: opening folders'
+)
+provides=('dux-music')
+conflicts=('dux-music' 'dux-music-bin' 'dux-player' 'dmusic')
+options=('!lto' '!debug')
+
+_repo="${DUX_MUSIC_REPO:-/home/j3/projects/dux-music}"
+_frag=""
+if [[ -n "${DUX_MUSIC_BRANCH:-}" ]]; then
+  _frag="#branch=${DUX_MUSIC_BRANCH}"
+fi
+source=(
+  "dux-music::git+file://${_repo}${_frag}"
+  "dux-qml-common::git+file://${_repo}/dux-qml-common"
+)
+sha256sums=('SKIP' 'SKIP')
+
+pkgver() {
+  cd "$srcdir/dux-music"
+  local base count hash
+  base=$(git describe --tags --match 'v[0-9]*' --abbrev=0 2>/dev/null | sed 's/^v//')
+  base=${base:-0.2.0}
+  count=$(git rev-list --count HEAD)
+  hash=$(git rev-parse --short=8 HEAD)
+  printf '%s.r%s.g%s' "$base" "$count" "$hash"
+}
+
+prepare() {
+  cd "$srcdir/dux-music"
+  git submodule init dux-qml-common
+  git config submodule.dux-qml-common.url "$srcdir/dux-qml-common"
+  git -c protocol.file.allow=always submodule update dux-qml-common
+}
+
+build() {
+  cd "$srcdir/dux-music"
+  local commit
+  commit=$(git rev-parse --short=8 HEAD)
+  GOFLAGS="-trimpath" make build QTRUNTIME=0 VERSION="$pkgver" COMMIT="$commit"
+}
+
+package() {
+  cd "$srcdir/dux-music"
+  make install QTRUNTIME=0 DESTDIR="$pkgdir" PREFIX=/usr
+}
