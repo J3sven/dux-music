@@ -32,15 +32,17 @@ const (
 )
 
 var (
-	errNoMatch   = permanentError{errors.New("no matching track on Last.fm")}
-	errAmbiguous = permanentError{errors.New("ambiguous track match on Last.fm")}
+	errNoMatch   = permanentError{errors.New("no matching canonical track found")}
+	errAmbiguous = permanentError{errors.New("ambiguous canonical track match")}
 )
 
-// lfmSearchTrack is one candidate returned by Last.fm's track.search.
-type lfmSearchTrack struct {
-	Name      string
-	Artist    string
-	Listeners int64
+// catalogTrack is one search candidate from Last.fm or Deezer.
+type catalogTrack struct {
+	Name       string
+	Artist     string
+	Album      string
+	Duration   float64 // seconds; 0 when search endpoint does not provide it
+	Popularity int64   // Last.fm listeners or Deezer rank
 }
 
 // lfmTrackInfo is the metadata returned by Last.fm's track.getInfo.
@@ -86,7 +88,7 @@ func parseFlexInt(raw json.RawMessage) int64 {
 	return n
 }
 
-func (f lastFM) searchTracks(ctx context.Context, apiKey, track, artist string, limit int) ([]lfmSearchTrack, int64, error) {
+func (f lastFM) searchTracks(ctx context.Context, apiKey, track, artist string, limit int) ([]catalogTrack, int64, error) {
 	p := url.Values{"method": {"track.search"}, "track": {track}, "limit": {strconv.Itoa(limit)}}
 	if artist != "" {
 		p.Set("artist", artist)
@@ -133,17 +135,17 @@ func (f lastFM) searchTracks(ctx context.Context, apiKey, track, artist string, 
 		}
 		items = []rawItem{single}
 	}
-	tracks := make([]lfmSearchTrack, 0, len(items))
+	tracks := make([]catalogTrack, 0, len(items))
 	for _, it := range items {
 		name, okN := sanitizeTag(it.Name)
 		art, okA := sanitizeTag(it.Artist)
 		if !okN || !okA {
 			continue
 		}
-		tracks = append(tracks, lfmSearchTrack{
-			Name:      name,
-			Artist:    art,
-			Listeners: parseFlexInt(it.Listeners),
+		tracks = append(tracks, catalogTrack{
+			Name:       name,
+			Artist:     art,
+			Popularity: parseFlexInt(it.Listeners),
 		})
 	}
 	return tracks, total, nil
@@ -535,7 +537,7 @@ func durationWithin(rawDur, candDur float64, minSec, ratio float64) bool {
 }
 
 type scoredCandidate struct {
-	track      lfmSearchTrack
+	track      catalogTrack
 	tier       int // 2: embedded artist, 1: reported artist, 0: title only
 	exact      bool
 	sim        float64
@@ -559,21 +561,24 @@ func (s *Service) MatchTrack(ctx context.Context, t source.Track) (artist, title
 	return resolved.Artist, resolved.Title, resolved.Album, true
 }
 
-// resolveCanonical looks up li on Last.fm and returns a Listen carrying the
-// highest-scrobbled canonical artist, title and album for that recording.
+// resolveCanonical looks up li on Last.fm (falling back to Deezer's public
+// catalog when the Last.fm key is non-Pro or missing) and returns a Listen
+// carrying the canonical artist, title and album for that recording.
 func (s *Service) resolveCanonical(ctx context.Context, li Listen) (Listen, error) {
 	if li.Matched {
 		return li, nil
 	}
-	k, err := s.apiKeys()
-	if err != nil {
-		// No Last.fm API key at all: skip lookup cleanly.
-		return li, nil
+	apiKey := ""
+	useDeezer := true
+	if k, err := s.apiKeys(); err == nil && !s.isProDenied(k.key) {
+		apiKey = k.key
+		useDeezer = false
 	}
-	if s.isProDenied(k.key) {
-		return li, nil
+	cacheScope := apiKey
+	if useDeezer {
+		cacheScope = "deezer"
 	}
-	key := newMatchKey(k.key, li)
+	key := newMatchKey(cacheScope, li)
 	if entry, ok := s.matchCache.get(key); ok {
 		if entry.err != nil {
 			return li, entry.err
@@ -586,18 +591,27 @@ func (s *Service) resolveCanonical(ctx context.Context, li Listen) (Listen, erro
 	call, leader := s.matchCache.acquire(key)
 	if leader {
 		defer s.matchCache.release(key, call)
-		resolved, lookupErr := s.lookupCanonical(s.ctx, k.key, li)
-		if errors.Is(lookupErr, errProRequired) {
-			s.noteProDenied(k.key)
-			call.skip = true
-		} else if lookupErr != nil {
+		cacheKey := key
+		var resolved Listen
+		var lookupErr error
+		if useDeezer {
+			resolved, lookupErr = s.lookupDeezer(s.ctx, li)
+		} else {
+			resolved, lookupErr = s.lookupCanonical(s.ctx, apiKey, li)
+			if errors.Is(lookupErr, errProRequired) {
+				s.noteProDenied(apiKey)
+				cacheKey = newMatchKey("deezer", li)
+				resolved, lookupErr = s.lookupDeezer(s.ctx, li)
+			}
+		}
+		if lookupErr != nil {
 			if permanent(lookupErr) {
-				s.matchCache.put(key, matchEntry{err: lookupErr})
+				s.matchCache.put(cacheKey, matchEntry{err: lookupErr})
 			}
 			call.err = lookupErr
 		} else {
 			entry := matchEntry{artist: resolved.Artist, title: resolved.Title, album: resolved.Album}
-			s.matchCache.put(key, entry)
+			s.matchCache.put(cacheKey, entry)
 			call.entry = entry
 		}
 		close(call.done)
@@ -607,9 +621,6 @@ func (s *Service) resolveCanonical(ctx context.Context, li Listen) (Listen, erro
 		case <-ctx.Done():
 			return li, ctx.Err()
 		}
-	}
-	if call.skip {
-		return li, nil
 	}
 	if call.err != nil {
 		return li, call.err
@@ -645,7 +656,7 @@ func (s *Service) lookupCanonical(ctx context.Context, apiKey string, li Listen)
 		artist string
 	}
 	var seenQueries []searchQuery
-	pool := map[string]lfmSearchTrack{}
+	pool := map[string]catalogTrack{}
 	// titleOnlyComplete records whether a title-only search returned the full result set.
 	titleOnlyComplete := map[string]bool{}
 
@@ -664,7 +675,7 @@ func (s *Service) lookupCanonical(ctx context.Context, apiKey string, li Listen)
 		}
 		for _, it := range items {
 			k := normalizeSearchText(it.Artist) + "\x00" + normalizeSearchText(it.Name)
-			if prev, ok := pool[k]; !ok || it.Listeners > prev.Listeners {
+			if prev, ok := pool[k]; !ok || it.Popularity > prev.Popularity {
 				pool[k] = it
 			}
 		}
@@ -715,8 +726,8 @@ func (s *Service) lookupCanonical(ctx context.Context, apiKey string, li Listen)
 			return li, err
 		}
 		if found && (info.Listeners > 0 || info.Playcount > 0) && !hasPresentationNoise(info.Name) {
-			directPool := map[string]lfmSearchTrack{
-				"direct": {Name: info.Name, Artist: info.Artist, Listeners: max(info.Listeners, info.Playcount)},
+			directPool := map[string]catalogTrack{
+				"direct": {Name: info.Name, Artist: info.Artist, Popularity: max(info.Listeners, info.Playcount)},
 			}
 			directScored := scoreCandidates(li, interps, rawArtists, directPool, titleOnlyComplete)
 			if len(directScored) == 1 && directScored[0].tier > 0 && durationWithin(li.Duration, info.Duration, 30, 0.15) {
@@ -755,7 +766,7 @@ func (s *Service) lookupCanonical(ctx context.Context, apiKey string, li Listen)
 	// retrieve canonical album + duration.
 	slices.SortStableFunc(scored, func(a, b scoredCandidate) int {
 		return cmp.Or(
-			cmp.Compare(b.track.Listeners, a.track.Listeners),
+			cmp.Compare(b.track.Popularity, a.track.Popularity),
 			cmp.Compare(b.sim, a.sim),
 			strings.Compare(a.track.Artist, b.track.Artist),
 			strings.Compare(a.track.Name, b.track.Name),
@@ -767,14 +778,14 @@ func (s *Service) lookupCanonical(ctx context.Context, apiKey string, li Listen)
 		info lfmTrackInfo
 	}
 	var options []resolvedOption
-	topListeners := scored[0].track.Listeners
+	topListeners := scored[0].track.Popularity
 	checked := 0
 	for _, c := range scored {
 		if checked >= maxInfoLookups {
 			break
 		}
 		// Skip tiny runner-ups once we already have a valid high-listener match.
-		if len(options) > 0 && topListeners > 0 && float64(c.track.Listeners) < runnerUpShare*float64(topListeners) {
+		if len(options) > 0 && topListeners > 0 && float64(c.track.Popularity) < runnerUpShare*float64(topListeners) {
 			break
 		}
 		checked++
@@ -804,10 +815,10 @@ func (s *Service) lookupCanonical(ctx context.Context, apiKey string, li Listen)
 		// Primary key: most scrobbled on Last.fm (global playcount, else listeners).
 		aPlays, bPlays := a.info.Playcount, b.info.Playcount
 		if aPlays == 0 {
-			aPlays = max(a.info.Listeners, a.cand.track.Listeners)
+			aPlays = max(a.info.Listeners, a.cand.track.Popularity)
 		}
 		if bPlays == 0 {
-			bPlays = max(b.info.Listeners, b.cand.track.Listeners)
+			bPlays = max(b.info.Listeners, b.cand.track.Popularity)
 		}
 		if c := cmp.Compare(bPlays, aPlays); c != 0 {
 			return c
@@ -830,6 +841,149 @@ func (s *Service) lookupCanonical(ctx context.Context, apiKey string, li Listen)
 	return applyCanonical(li, winner.Artist, winner.Name, winner.Album), nil
 }
 
+func deezerQuery(title, artist string) string {
+	quote := func(v string) string {
+		return `"` + strings.ReplaceAll(v, `"`, ` `) + `"`
+	}
+	if artist != "" {
+		return "artist:" + quote(artist) + " track:" + quote(title)
+	}
+	return "track:" + quote(title)
+}
+
+func (s *Service) lookupDeezer(ctx context.Context, li Listen) (Listen, error) {
+	interps := rawInterpretations(li.Title)
+	if len(interps) == 0 {
+		return li, errNoMatch
+	}
+	rawArtists := rawArtistList(li)
+	primaryArtist := ""
+	if len(rawArtists) > 0 {
+		primaryArtist = rawArtists[0]
+	}
+
+	var seenQueries []string
+	pool := map[string]catalogTrack{}
+	titleOnlyComplete := map[string]bool{}
+
+	runQuery := func(q, titleOnlyKey string) error {
+		q = strings.TrimSpace(q)
+		if q == "" || slices.Contains(seenQueries, q) {
+			return nil
+		}
+		seenQueries = append(seenQueries, q)
+		items, total, err := s.dz.searchTracks(ctx, q, searchLimit)
+		if err != nil {
+			return err
+		}
+		if titleOnlyKey != "" {
+			titleOnlyComplete[titleOnlyKey] = total <= int64(len(items))
+		}
+		for _, it := range items {
+			k := normalizeSearchText(it.Artist) + "\x00" + normalizeSearchText(it.Name) + "\x00" + normalizeSearchText(it.Album)
+			if prev, ok := pool[k]; !ok || it.Popularity > prev.Popularity {
+				pool[k] = it
+			}
+		}
+		return nil
+	}
+
+	preferred := interps[0]
+	prefQueryTitle := queryTitleFor(preferred.title)
+	prefArtist := preferred.embeddedArtist
+	if prefArtist == "" {
+		prefArtist = primaryArtist
+	}
+	if prefArtist != "" {
+		if err := runQuery(deezerQuery(prefQueryTitle, prefArtist), ""); err != nil {
+			return li, err
+		}
+	}
+
+	scored := scoreCandidates(li, interps, rawArtists, pool, titleOnlyComplete)
+	hasArtistMatch := slices.ContainsFunc(scored, func(c scoredCandidate) bool { return c.tier > 0 })
+
+	// Deezer's structured filter can miss slashes or punctuation in artist names
+	// (e.g. "K/DA"); retry with a plain combined query before broadening further.
+	if !hasArtistMatch && prefArtist != "" {
+		if err := runQuery(prefArtist+" "+prefQueryTitle, ""); err != nil {
+			return li, err
+		}
+		scored = scoreCandidates(li, interps, rawArtists, pool, titleOnlyComplete)
+		hasArtistMatch = slices.ContainsFunc(scored, func(c scoredCandidate) bool { return c.tier > 0 })
+	}
+
+	if !hasArtistMatch && len(interps) > 1 && primaryArtist != "" {
+		if err := runQuery(deezerQuery(queryTitleFor(interps[1].title), primaryArtist), ""); err != nil {
+			return li, err
+		}
+		scored = scoreCandidates(li, interps, rawArtists, pool, titleOnlyComplete)
+		hasArtistMatch = slices.ContainsFunc(scored, func(c scoredCandidate) bool { return c.tier > 0 })
+	}
+
+	if !hasArtistMatch {
+		if err := runQuery(deezerQuery(prefQueryTitle, ""), normalizeSearchText(prefQueryTitle)); err != nil {
+			return li, err
+		}
+		if len(interps) > 1 {
+			t2 := queryTitleFor(interps[1].title)
+			if err := runQuery(deezerQuery(t2, ""), normalizeSearchText(t2)); err != nil {
+				return li, err
+			}
+		}
+		scored = scoreCandidates(li, interps, rawArtists, pool, titleOnlyComplete)
+	}
+
+	// Filter by duration (Deezer always returns duration in seconds).
+	scored = slices.DeleteFunc(scored, func(c scoredCandidate) bool {
+		if c.tier == 0 {
+			return li.Duration <= 0 || c.track.Duration <= 0 || !durationWithin(li.Duration, c.track.Duration, 10, 0.05)
+		}
+		return !durationWithin(li.Duration, c.track.Duration, 30, 0.15)
+	})
+	if len(scored) == 0 {
+		return li, errNoMatch
+	}
+
+	bestTier := 0
+	for _, c := range scored {
+		bestTier = max(bestTier, c.tier)
+	}
+	scored = slices.DeleteFunc(scored, func(c scoredCandidate) bool { return c.tier < bestTier })
+
+	if slices.ContainsFunc(scored, func(c scoredCandidate) bool { return c.featCorrob }) {
+		scored = slices.DeleteFunc(scored, func(c scoredCandidate) bool {
+			return c.featKey != "" && !c.featCorrob
+		})
+	}
+
+	if err := checkAmbiguity(li, scored, bestTier); err != nil {
+		return li, err
+	}
+
+	rawAlbumNorm := normalizeSearchText(li.Album)
+	slices.SortStableFunc(scored, func(a, b scoredCandidate) int {
+		if c := cmp.Compare(b.track.Popularity, a.track.Popularity); c != 0 {
+			return c
+		}
+		aAlbum := rawAlbumNorm != "" && normalizeSearchText(a.track.Album) == rawAlbumNorm
+		bAlbum := rawAlbumNorm != "" && normalizeSearchText(b.track.Album) == rawAlbumNorm
+		if aAlbum != bAlbum {
+			if aAlbum {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Or(
+			cmp.Compare(durationDelta(li.Duration, a.track.Duration), durationDelta(li.Duration, b.track.Duration)),
+			cmp.Compare(b.sim, a.sim),
+		)
+	})
+
+	winner := scored[0].track
+	return applyCanonical(li, winner.Artist, winner.Name, winner.Album), nil
+}
+
 func durationDelta(a, b float64) float64 {
 	if a <= 0 || b <= 0 {
 		return math.Inf(1)
@@ -845,7 +999,7 @@ func queryTitleFor(title string) string {
 	return title
 }
 
-func scoreCandidates(li Listen, interps []interpretation, rawArtists []string, pool map[string]lfmSearchTrack, titleOnlyComplete map[string]bool) []scoredCandidate {
+func scoreCandidates(li Listen, interps []interpretation, rawArtists []string, pool map[string]catalogTrack, titleOnlyComplete map[string]bool) []scoredCandidate {
 	var out []scoredCandidate
 	for _, cand := range pool {
 		if hasPresentationNoise(cand.Name) || reTopicSuffix.MatchString(cand.Artist) {
@@ -1017,7 +1171,6 @@ type inflightCall struct {
 	done  chan struct{}
 	entry matchEntry
 	err   error
-	skip  bool
 }
 
 type matchCache struct {

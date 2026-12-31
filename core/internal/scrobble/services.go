@@ -309,3 +309,72 @@ func (f lastFM) submit(ctx context.Context, k lastFMKeys, li Listen, nowPlaying 
 	}
 	return f.call(ctx, true, k, p, nil)
 }
+
+// deezer queries Deezer's public keyless search endpoint when Last.fm read
+// endpoints are unavailable (non-Pro API key / error 33).
+type deezer struct {
+	base string
+	http *http.Client
+}
+
+func (d deezer) searchTracks(ctx context.Context, query string, limit int) ([]catalogTrack, int64, error) {
+	p := url.Values{"q": {query}, "limit": {strconv.Itoa(limit)}}
+	req, err := http.NewRequest(http.MethodGet, d.base+"?"+p.Encode(), nil)
+	if err != nil {
+		return nil, 0, errors.New("deezer: build request")
+	}
+	code, reply, err := fetch(ctx, d.http, req)
+	if err != nil {
+		return nil, 0, err
+	}
+	if code != http.StatusOK {
+		return nil, 0, fmt.Errorf("deezer: HTTP %d", code)
+	}
+	var out struct {
+		Error *struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+		Total json.RawMessage `json:"total"`
+		Data  []struct {
+			Title    string          `json:"title"`
+			Duration json.RawMessage `json:"duration"`
+			Rank     json.RawMessage `json:"rank"`
+			Artist   struct {
+				Name string `json:"name"`
+			} `json:"artist"`
+			Album struct {
+				Title string `json:"title"`
+			} `json:"album"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(reply, &out); err != nil {
+		return nil, 0, err
+	}
+	if out.Error != nil && out.Error.Code != 0 {
+		err := fmt.Errorf("deezer: %s (%d)", out.Error.Message, out.Error.Code)
+		// Code 4 is Deezer's quota/rate limit error; treat as transient.
+		if out.Error.Code == 4 || out.Error.Code >= 500 {
+			return nil, 0, err
+		}
+		return nil, 0, permanentError{err}
+	}
+	total := parseFlexInt(out.Total)
+	tracks := make([]catalogTrack, 0, len(out.Data))
+	for _, it := range out.Data {
+		name, okN := sanitizeTag(it.Title)
+		art, okA := sanitizeTag(it.Artist.Name)
+		if !okN || !okA {
+			continue
+		}
+		album, _ := sanitizeTag(it.Album.Title)
+		tracks = append(tracks, catalogTrack{
+			Name:       name,
+			Artist:     art,
+			Album:      album,
+			Duration:   float64(parseFlexInt(it.Duration)),
+			Popularity: parseFlexInt(it.Rank),
+		})
+	}
+	return tracks, total, nil
+}

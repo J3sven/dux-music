@@ -345,7 +345,8 @@ func newTestService(t *testing.T, l Libraries, f *fakeServices, dir string) *Ser
 func testConfig(t *testing.T, l Libraries, f *fakeServices, dir string) Config {
 	return Config{ConfigDir: dir, StateDir: dir, Libraries: l, Secrets: secrets(t, dir),
 		Publish: func(string, any) {}, HTTP: &http.Client{Transport: inProcess{f.handler(t)}},
-		ListenBrainzURL: "http://lb.example", LastFMURL: "http://fm.example/2.0/", LastFMAuthURL: "https://auth.example/"}
+		ListenBrainzURL: "http://lb.example", LastFMURL: "http://fm.example/2.0/", LastFMAuthURL: "https://auth.example/",
+		DeezerURL: "http://dz.example/search/track"}
 }
 
 // inProcess answers requests without a connection, which synctest can't wait for.

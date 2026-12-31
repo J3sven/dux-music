@@ -51,8 +51,8 @@ type Config struct {
 	// Counted, when set, is told of each play a library's server took.
 	Counted func(ctx context.Context, library, id string, at time.Time)
 	// Endpoints, for tests; empty means the real services.
-	HTTP                                      *http.Client
-	ListenBrainzURL, LastFMURL, LastFMAuthURL string
+	HTTP                                                 *http.Client
+	ListenBrainzURL, LastFMURL, LastFMAuthURL, DeezerURL string
 	// The app's own Last.fm account; empty when the build has none.
 	LastFMKey, LastFMSecret string
 }
@@ -89,6 +89,7 @@ type Service struct {
 	cfg        Config
 	lb         listenBrainz
 	fm         lastFM
+	dz         deezer
 	queue      *queue
 	matchCache *matchCache
 
@@ -126,11 +127,15 @@ func New(ctx context.Context, cfg Config) *Service {
 	if cfg.LastFMAuthURL == "" {
 		cfg.LastFMAuthURL = "https://www.last.fm/api/auth/"
 	}
+	if cfg.DeezerURL == "" {
+		cfg.DeezerURL = "https://api.deezer.com/search/track"
+	}
 	s := &Service{
 		cfg:        cfg,
 		ctx:        ctx,
 		lb:         listenBrainz{base: cfg.ListenBrainzURL, version: cfg.Version, http: cfg.HTTP},
 		fm:         lastFM{base: cfg.LastFMURL, authBase: cfg.LastFMAuthURL, http: cfg.HTTP},
+		dz:         deezer{base: cfg.DeezerURL, http: cfg.HTTP},
 		queue:      openQueue(filepath.Join(cfg.StateDir, queueFile)),
 		matchCache: newMatchCache(matchCacheEntries),
 	}
@@ -374,7 +379,7 @@ func (s *Service) noteProDenied(apiKey string) {
 	s.proDeniedKey = apiKey
 	s.mu.Unlock()
 	if first {
-		log.Warnf("Last.fm tag matching skipped: API key requires Last.fm Pro (error 33)")
+		log.Infof("Last.fm read API requires Last.fm Pro (error 33); falling back to Deezer catalog for tag matching")
 	}
 }
 

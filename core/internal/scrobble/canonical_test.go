@@ -19,10 +19,12 @@ import (
 
 type fakeCatalog struct {
 	mu           sync.Mutex
-	search       func(track, artist string) (tracks []lfmSearchTrack, total int64, errCode int, httpStatus int)
+	search       func(track, artist string) (tracks []catalogTrack, total int64, errCode int, httpStatus int)
 	info         func(artist, track string) (info lfmTrackInfo, found bool, errCode int, httpStatus int)
+	deezer       func(query string) (tracks []catalogTrack, total int64, errCode int, httpStatus int)
 	searchCalls  int
 	infoCalls    int
+	deezerCalls  int
 	scrobbleDown bool
 	fmScrobbles  []scrobbleSubmission
 	lbScrobbles  []scrobbleSubmission
@@ -69,6 +71,38 @@ func (fc *fakeCatalog) handler() http.Handler {
 			Timestamp: strconv.FormatInt(p.ListenedAt, 10),
 		})
 	})
+	mux.HandleFunc("/search/track", func(w http.ResponseWriter, r *http.Request) {
+		fc.mu.Lock()
+		fc.deezerCalls++
+		fn := fc.deezer
+		fc.mu.Unlock()
+		if fn == nil {
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{}, "total": 0})
+			return
+		}
+		items, total, errCode, status := fn(r.URL.Query().Get("q"))
+		if status != 0 {
+			w.WriteHeader(status)
+		}
+		if errCode != 0 {
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": errCode, "message": "error"}})
+			return
+		}
+		if status >= 400 {
+			return
+		}
+		data := make([]map[string]any, 0, len(items))
+		for _, it := range items {
+			data = append(data, map[string]any{
+				"title":    it.Name,
+				"duration": int(it.Duration),
+				"rank":     it.Popularity,
+				"artist":   map[string]any{"name": it.Artist},
+				"album":    map[string]any{"title": it.Album},
+			})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": data, "total": total})
+	})
 	mux.HandleFunc("/2.0/", func(w http.ResponseWriter, r *http.Request) {
 		_ = r.ParseForm()
 		p := r.Form
@@ -102,7 +136,7 @@ func (fc *fakeCatalog) handler() http.Handler {
 				rawItems = append(rawItems, map[string]any{
 					"name":      it.Name,
 					"artist":    it.Artist,
-					"listeners": strconv.FormatInt(it.Listeners, 10),
+					"listeners": strconv.FormatInt(it.Popularity, 10),
 				})
 			}
 			var trackField any = rawItems
@@ -189,6 +223,7 @@ func newCanonicalService(t *testing.T, l Libraries, fc *fakeCatalog, dir string)
 		ListenBrainzURL: "http://lb.example",
 		LastFMURL:       "http://fm.example/2.0/",
 		LastFMAuthURL:   "https://auth.example/",
+		DeezerURL:       "http://dz.example/search/track",
 	}
 	s := New(ctx, cfg)
 	_, err := s.StartLastFM(ctx, "pro-key", "pro-secret")
@@ -207,11 +242,11 @@ func TestCanonicalMatchingUsesMostScrobbledVersion(t *testing.T) {
 	require.NoError(s, svc.SetLibraryMatch("ytm", true))
 
 	s.Step("noisy upload title splits embedded artist, ignores dirty Last.fm entry, and caches across now playing and played")
-	fc.search = func(track, artist string) ([]lfmSearchTrack, int64, int, int) {
+	fc.search = func(track, artist string) ([]catalogTrack, int64, int, int) {
 		if strings.EqualFold(artist, "Bakar") {
-			return []lfmSearchTrack{
-				{Name: "Hell N Back (Official Video)", Artist: "Bakar", Listeners: 999999},
-				{Name: "Hell N Back", Artist: "Bakar", Listeners: 500000},
+			return []catalogTrack{
+				{Name: "Hell N Back (Official Video)", Artist: "Bakar", Popularity: 999999},
+				{Name: "Hell N Back", Artist: "Bakar", Popularity: 500000},
 			}, 2, 0, 0
 		}
 		return nil, 0, 0, 0
@@ -242,11 +277,11 @@ func TestCanonicalMatchingUsesMostScrobbledVersion(t *testing.T) {
 
 	s.Step("featured multi-artist recording picks the highest playcount canonical spelling")
 	fullTitle := "Flower In A Hurricane (feat. Tame Impala, SZA, King Gizzard & the Lizard Wizard) [From GTAVI: Original Score]"
-	fc.search = func(track, artist string) ([]lfmSearchTrack, int64, int, int) {
-		return []lfmSearchTrack{
-			{Name: "Flower In A Hurricane [From GTAVI: Original Score]", Artist: "Justice", Listeners: 12000},
-			{Name: fullTitle, Artist: "Justice", Listeners: 45000},
-			{Name: "Flower In A Hurricane (feat. Somebody Else)", Artist: "Justice", Listeners: 80000},
+	fc.search = func(track, artist string) ([]catalogTrack, int64, int, int) {
+		return []catalogTrack{
+			{Name: "Flower In A Hurricane [From GTAVI: Original Score]", Artist: "Justice", Popularity: 12000},
+			{Name: fullTitle, Artist: "Justice", Popularity: 45000},
+			{Name: "Flower In A Hurricane (feat. Somebody Else)", Artist: "Justice", Popularity: 80000},
 		}, 3, 0, 0
 	}
 	fc.info = func(artist, track string) (lfmTrackInfo, bool, int, int) {
@@ -275,10 +310,10 @@ func TestCanonicalMatchingUsesMostScrobbledVersion(t *testing.T) {
 	assert.Equal(s, fullTitle, lb[0].Track)
 
 	s.Step("remaster tags unify with the higher-scrobbled studio track")
-	fc.search = func(track, artist string) ([]lfmSearchTrack, int64, int, int) {
-		return []lfmSearchTrack{
-			{Name: "Bohemian Rhapsody - Remastered 2011", Artist: "Queen", Listeners: 400000},
-			{Name: "Bohemian Rhapsody", Artist: "Queen", Listeners: 1500000},
+	fc.search = func(track, artist string) ([]catalogTrack, int64, int, int) {
+		return []catalogTrack{
+			{Name: "Bohemian Rhapsody - Remastered 2011", Artist: "Queen", Popularity: 400000},
+			{Name: "Bohemian Rhapsody", Artist: "Queen", Popularity: 1500000},
 		}, 2, 0, 0
 	}
 	fc.info = func(artist, track string) (lfmTrackInfo, bool, int, int) {
@@ -306,7 +341,7 @@ func TestCanonicalStrictModeSkipsUnmatchedAndAmbiguous(t *testing.T) {
 	cases := []struct {
 		name   string
 		track  source.Track
-		search []lfmSearchTrack
+		search []catalogTrack
 		total  int64
 		infos  map[string]lfmTrackInfo
 		want   string // empty means skipped
@@ -319,58 +354,58 @@ func TestCanonicalStrictModeSkipsUnmatchedAndAmbiguous(t *testing.T) {
 		{
 			name:   "live version does not match studio",
 			track:  source.Track{Library: "ytm", ID: "2", Artist: "Bakar", Title: "Hell N Back (Live)", Duration: 213},
-			search: []lfmSearchTrack{{Name: "Hell N Back", Artist: "Bakar", Listeners: 500000}},
+			search: []catalogTrack{{Name: "Hell N Back", Artist: "Bakar", Popularity: 500000}},
 			total:  1,
 			infos:  map[string]lfmTrackInfo{"Hell N Back": {Name: "Hell N Back", Artist: "Bakar", Duration: 213, Playcount: 500000}},
 		},
 		{
 			name:   "multipart live year mismatch",
 			track:  source.Track{Library: "ytm", ID: "3", Artist: "Bakar", Title: "A Very Long Song Title - Live - 2024", Duration: 213},
-			search: []lfmSearchTrack{{Name: "A Very Long Song Title - Live - 2023", Artist: "Bakar", Listeners: 10000}},
+			search: []catalogTrack{{Name: "A Very Long Song Title - Live - 2023", Artist: "Bakar", Popularity: 10000}},
 			total:  1,
 			infos:  map[string]lfmTrackInfo{"A Very Long Song Title - Live - 2023": {Name: "A Very Long Song Title - Live - 2023", Artist: "Bakar", Duration: 213, Playcount: 10000}},
 		},
 		{
 			name:   "different remix artists do not match",
 			track:  source.Track{Library: "ytm", ID: "4", Artist: "Bakar", Title: "Song (DJ One Remix)", Duration: 213},
-			search: []lfmSearchTrack{{Name: "Song (DJ Two Remix)", Artist: "Bakar", Listeners: 10000}},
+			search: []catalogTrack{{Name: "Song (DJ Two Remix)", Artist: "Bakar", Popularity: 10000}},
 			total:  1,
 		},
 		{
 			name:   "conflicting featured guests do not match",
 			track:  source.Track{Library: "ytm", ID: "5", Artist: "Justice", Title: "Song (feat. Guest One)", Duration: 200},
-			search: []lfmSearchTrack{{Name: "Song (feat. Guest Two)", Artist: "Justice", Listeners: 10000}},
+			search: []catalogTrack{{Name: "Song (feat. Guest Two)", Artist: "Justice", Popularity: 10000}},
 			total:  1,
 		},
 		{
 			name:  "ambiguous competing uncorroborated featured versions",
 			track: source.Track{Library: "ytm", ID: "6", Artist: "Justice", Title: "Song", Duration: 200},
-			search: []lfmSearchTrack{
-				{Name: "Song (feat. Guest One)", Artist: "Justice", Listeners: 10000},
-				{Name: "Song (feat. Guest Two)", Artist: "Justice", Listeners: 9000},
+			search: []catalogTrack{
+				{Name: "Song (feat. Guest One)", Artist: "Justice", Popularity: 10000},
+				{Name: "Song (feat. Guest Two)", Artist: "Justice", Popularity: 9000},
 			},
 			total: 2,
 		},
 		{
 			name:  "ambiguous title-only with multiple artists",
 			track: source.Track{Library: "ytm", ID: "7", Artist: "Random Uploads", Title: "Hell N Back", Duration: 213},
-			search: []lfmSearchTrack{
-				{Name: "Hell N Back", Artist: "Bakar", Listeners: 500000},
-				{Name: "Hell N Back", Artist: "Other Artist", Listeners: 1000},
+			search: []catalogTrack{
+				{Name: "Hell N Back", Artist: "Bakar", Popularity: 500000},
+				{Name: "Hell N Back", Artist: "Other Artist", Popularity: 1000},
 			},
 			total: 2,
 		},
 		{
 			name:   "title-only requires Last.fm duration corroboration",
 			track:  source.Track{Library: "ytm", ID: "8", Artist: "Random Uploads", Title: "Unique Song", Duration: 213},
-			search: []lfmSearchTrack{{Name: "Unique Song", Artist: "Bakar", Listeners: 50000}},
+			search: []catalogTrack{{Name: "Unique Song", Artist: "Bakar", Popularity: 50000}},
 			total:  1,
 			infos:  map[string]lfmTrackInfo{"Unique Song": {Name: "Unique Song", Artist: "Bakar", Duration: 0, Playcount: 50000}},
 		},
 		{
 			name:   "title-only matches when unique, complete and duration agrees",
 			track:  source.Track{Library: "ytm", ID: "9", Artist: "Random Uploads", Title: "Unique Song", Duration: 213},
-			search: []lfmSearchTrack{{Name: "Unique Song", Artist: "Bakar", Listeners: 50000}},
+			search: []catalogTrack{{Name: "Unique Song", Artist: "Bakar", Popularity: 50000}},
 			total:  1,
 			infos:  map[string]lfmTrackInfo{"Unique Song": {Name: "Unique Song", Artist: "Bakar", Duration: 214, Playcount: 50000}},
 			want:   "Unique Song",
@@ -378,14 +413,14 @@ func TestCanonicalStrictModeSkipsUnmatchedAndAmbiguous(t *testing.T) {
 		{
 			name:   "duration far off rejects reported artist match",
 			track:  source.Track{Library: "ytm", ID: "10", Artist: "Bakar", Title: "Hell N Back", Duration: 320},
-			search: []lfmSearchTrack{{Name: "Hell N Back", Artist: "Bakar", Listeners: 500000}},
+			search: []catalogTrack{{Name: "Hell N Back", Artist: "Bakar", Popularity: 500000}},
 			total:  1,
 			infos:  map[string]lfmTrackInfo{"Hell N Back": {Name: "Hell N Back", Artist: "Bakar", Duration: 213, Playcount: 500000}},
 		},
 		{
 			name:   "partial artist prefix never matches",
 			track:  source.Track{Library: "ytm", ID: "11", Artist: "Just", Title: "Hell N Back", Duration: 213},
-			search: []lfmSearchTrack{{Name: "Hell N Back", Artist: "Justice", Listeners: 500000}},
+			search: []catalogTrack{{Name: "Hell N Back", Artist: "Justice", Popularity: 500000}},
 			total:  50, // truncated title-only search cannot corroborate tier 0 either
 		},
 	}
@@ -393,7 +428,7 @@ func TestCanonicalStrictModeSkipsUnmatchedAndAmbiguous(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			fc := &fakeCatalog{
-				search: func(track, artist string) ([]lfmSearchTrack, int64, int, int) {
+				search: func(track, artist string) ([]catalogTrack, int64, int, int) {
 					return c.search, c.total, 0, 0
 				},
 				info: func(artist, track string) (lfmTrackInfo, bool, int, int) {
@@ -425,29 +460,69 @@ func TestCanonicalStrictModeSkipsUnmatchedAndAmbiguous(t *testing.T) {
 	}
 }
 
-func TestCanonicalLookupSkipsCleanlyOnProError33(t *testing.T) {
+func TestCanonicalProError33FallsBackToDeezer(t *testing.T) {
 	s := testenv.NewSteps(t)
 	ctx := context.Background()
 	fc := &fakeCatalog{
-		search: func(track, artist string) ([]lfmSearchTrack, int64, int, int) {
+		search: func(track, artist string) ([]catalogTrack, int64, int, int) {
 			return nil, 0, lastFMProRequired, http.StatusForbidden
+		},
+		deezer: func(query string) ([]catalogTrack, int64, int, int) {
+			switch {
+			case strings.Contains(query, "VALORANT"):
+				return []catalogTrack{
+					{Name: "my lawyer said don't", Artist: "VALORANT", Album: "my lawyer said don't", Duration: 133, Popularity: 400000},
+				}, 1, 0, 0
+			case query == "K/DA GIRLS":
+				// Structured query missed slash in K/DA; plain fallback succeeds.
+				return []catalogTrack{
+					{Name: "GIRLS", Artist: "K/DA", Album: "ALL OUT", Duration: 223, Popularity: 650000},
+				}, 1, 0, 0
+			}
+			return nil, 0, 0, 0
 		},
 	}
 	svc := newCanonicalService(t, libs{"ytm": localSource{"ytm"}}, fc, t.TempDir())
 	require.NoError(s, svc.SetLibraryMatch("ytm", true))
 
-	s.Step("error 33 falls back to raw scrobble and caches denial for that key")
-	svc.report(source.Track{Library: "ytm", ID: "t1", Artist: "Bakar", Title: "Hell N Back"}, false, time.Unix(1700000000, 0))
-	svc.report(source.Track{Library: "ytm", ID: "t2", Artist: "Bakar", Title: "Other"}, false, time.Unix(1700000100, 0))
+	s.Step("error 33 immediately falls back to Deezer for both scrobbling and MatchTrack")
+	tr1 := source.Track{
+		Library: "ytm", ID: "t1", Artist: "VALORANT, 8AE",
+		Artists: []source.ArtistRef{{Name: "VALORANT"}, {Name: "8AE"}},
+		Title:   "my lawyer said don't", Duration: 133,
+	}
+	svc.report(tr1, false, time.Unix(1700000000, 0))
 	fm, lb := fc.take()
-	require.Len(s, fm, 2)
-	require.Len(s, lb, 2)
-	assert.Equal(s, "Hell N Back", fm[0].Track)
-	assert.Equal(s, 1, fc.searchCalls, "does not hammer track.search after error 33")
+	require.Len(s, fm, 1)
+	require.Len(s, lb, 1)
+	assert.Equal(s, "VALORANT", fm[0].Artist)
+	assert.Equal(s, "my lawyer said don't", fm[0].Track)
+	assert.Equal(s, "VALORANT", lb[0].Artist)
 
-	s.Step("connecting a new Last.fm API key clears the error 33 denial")
-	fc.search = func(track, artist string) ([]lfmSearchTrack, int64, int, int) {
-		return []lfmSearchTrack{{Name: "Canonical", Artist: "Bakar", Listeners: 1000}}, 1, 0, 0
+	artist, title, album, ok := svc.MatchTrack(ctx, tr1)
+	require.True(s, ok)
+	assert.Equal(s, "VALORANT", artist)
+	assert.Equal(s, "my lawyer said don't", title)
+	assert.Equal(s, "my lawyer said don't", album)
+	assert.Equal(s, 1, fc.searchCalls, "caches error 33 for this key")
+	assert.Equal(s, 1, fc.deezerCalls, "MatchTrack reuses Deezer cache entry")
+
+	s.Step("subsequent tracks go straight to Deezer and handle slashes in artist names")
+	tr2 := source.Track{
+		Library: "ytm", ID: "t2", Artist: "K/DA, DJ Sona, League of Legends",
+		Artists: []source.ArtistRef{{Name: "K/DA"}, {Name: "DJ Sona"}, {Name: "League of Legends"}},
+		Title:   "GIRLS (feat. Sorana & Royal & the Serpent)", Duration: 223,
+	}
+	artist, title, album, ok = svc.MatchTrack(ctx, tr2)
+	require.True(s, ok)
+	assert.Equal(s, "K/DA", artist)
+	assert.Equal(s, "GIRLS", title)
+	assert.Equal(s, "ALL OUT", album)
+	assert.Equal(s, 1, fc.searchCalls, "did not re-hit Last.fm after error 33")
+
+	s.Step("connecting a new Last.fm Pro key clears error 33 and resumes Last.fm lookups")
+	fc.search = func(track, artist string) ([]catalogTrack, int64, int, int) {
+		return []catalogTrack{{Name: "Canonical", Artist: "Bakar", Popularity: 1000}}, 1, 0, 0
 	}
 	fc.info = func(artist, track string) (lfmTrackInfo, bool, int, int) {
 		return lfmTrackInfo{Name: "Canonical", Artist: "Bakar", Album: "Album", Playcount: 5000}, true, 0, 0
@@ -460,13 +535,14 @@ func TestCanonicalLookupSkipsCleanlyOnProError33(t *testing.T) {
 	require.Len(s, fm, 1)
 	assert.Equal(s, "Canonical", fm[0].Track)
 	assert.Equal(s, "Album", fm[0].Album)
+	assert.Equal(s, 2, fc.searchCalls)
 }
 
 func TestCanonicalTransientLookupQueuesAndReplaysCanonically(t *testing.T) {
 	s := testenv.NewSteps(t)
 	dir := t.TempDir()
 	fc := &fakeCatalog{
-		search: func(track, artist string) ([]lfmSearchTrack, int64, int, int) {
+		search: func(track, artist string) ([]catalogTrack, int64, int, int) {
 			return nil, 0, 29, http.StatusTooManyRequests
 		},
 	}
@@ -487,8 +563,8 @@ func TestCanonicalTransientLookupQueuesAndReplaysCanonically(t *testing.T) {
 	s.Step("flush resolves once, persists canonical match when delivery fails, then delivers without re-searching")
 	fc.mu.Lock()
 	fc.scrobbleDown = true
-	fc.search = func(track, artist string) ([]lfmSearchTrack, int64, int, int) {
-		return []lfmSearchTrack{{Name: "Hell N Back", Artist: "Bakar", Listeners: 500000}}, 1, 0, 0
+	fc.search = func(track, artist string) ([]catalogTrack, int64, int, int) {
+		return []catalogTrack{{Name: "Hell N Back", Artist: "Bakar", Popularity: 500000}}, 1, 0, 0
 	}
 	fc.info = func(artist, track string) (lfmTrackInfo, bool, int, int) {
 		return lfmTrackInfo{Name: "Hell N Back", Artist: "Bakar", Album: "Will You Be My Yellow?", Duration: 213, Playcount: 4200000}, true, 0, 0
@@ -498,7 +574,7 @@ func TestCanonicalTransientLookupQueuesAndReplaysCanonically(t *testing.T) {
 	require.Equal(s, 2, svc.Status().Queued)
 
 	// Simulate restart: new service has an empty in-memory cache, yet queued
-	// items carry Matched: true so no Last.fm read lookup is needed on replay.
+	// items carry Matched: true so no read lookup is needed on replay.
 	fc.mu.Lock()
 	fc.scrobbleDown = false
 	beforeSearch := fc.searchCalls
@@ -508,6 +584,7 @@ func TestCanonicalTransientLookupQueuesAndReplaysCanonically(t *testing.T) {
 		ConfigDir: dir, StateDir: dir, Libraries: l, Secrets: secrets(t, dir),
 		Publish: func(string, any) {}, HTTP: &http.Client{Transport: inProcess{fc.handler()}},
 		ListenBrainzURL: "http://lb.example", LastFMURL: "http://fm.example/2.0/", LastFMAuthURL: "https://auth.example/",
+		DeezerURL: "http://dz.example/search/track",
 	})
 	assert.Eventually(s, func() bool { return restarted.Status().Queued == 0 }, testenv.Wait, 10*time.Millisecond)
 	fm, lb = fc.take()
@@ -525,10 +602,10 @@ func TestMatchTrackDeduplicatesConcurrentLookups(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
 	fc := &fakeCatalog{
-		search: func(track, artist string) ([]lfmSearchTrack, int64, int, int) {
+		search: func(track, artist string) ([]catalogTrack, int64, int, int) {
 			close(started)
 			<-release
-			return []lfmSearchTrack{{Name: "Hell N Back", Artist: "Bakar", Listeners: 500000}}, 1, 0, 0
+			return []catalogTrack{{Name: "Hell N Back", Artist: "Bakar", Popularity: 500000}}, 1, 0, 0
 		},
 		info: func(artist, track string) (lfmTrackInfo, bool, int, int) {
 			return lfmTrackInfo{Name: "Hell N Back", Artist: "Bakar", Album: "Will You Be My Yellow?", Duration: 213, Playcount: 4200000}, true, 0, 0
