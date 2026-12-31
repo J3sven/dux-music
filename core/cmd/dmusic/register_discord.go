@@ -12,6 +12,7 @@ import (
 	"github.com/duxlabs-dev/dux-music/core/internal/discord"
 	"github.com/duxlabs-dev/dux-music/core/internal/ipc"
 	"github.com/duxlabs-dev/dux-music/core/internal/player"
+	"github.com/duxlabs-dev/dux-music/core/internal/scrobble"
 	"github.com/duxlabs-dev/dux-music/core/internal/settings"
 	"github.com/duxlabs-dev/dux-music/core/internal/source"
 	"github.com/duxlabs-dev/dux-music/core/internal/template"
@@ -108,6 +109,16 @@ type presence struct {
 	// found tells the windows that a cover was found.
 	found func()
 
+	// matchTags resolves canonical Last.fm artist, title and album; it runs without mu.
+	matchTags  func(ctx context.Context, t source.Track) (artist, title, album string, ok bool)
+	tagArtist  string
+	tagTitle   string
+	tagAlbum   string
+	hasTags    bool
+	tagsFor    string // track key whose tag lookup ended
+	tagLooking string // track key currently being looked up
+	untag      context.CancelFunc
+
 	// libraryName reads a library's name; it runs without mu.
 	libraryName func(id string) string
 	library     string // name of the last status' library
@@ -131,6 +142,7 @@ func (p *presence) apply(s settings.Settings) {
 	case !on && p.client != nil:
 		old, p.client, p.start = p.client, nil, time.Time{}
 		p.dropLookup()
+		p.dropTagLookup()
 	case changed && !p.start.IsZero():
 		p.send()
 	}
@@ -222,6 +234,7 @@ func (p *presence) show(position float64, length time.Duration) {
 		p.client.Clear()
 		p.start = time.Time{}
 		p.dropLookup()
+		p.dropTagLookup()
 		return
 	}
 	p.start = time.Now().Add(-time.Duration(position * float64(time.Second)))
@@ -229,14 +242,32 @@ func (p *presence) show(position float64, length time.Duration) {
 	p.send()
 }
 
-// send sends the card with the current start time and starts a cover lookup the card lacks. Callers hold mu.
+// shownTrack returns t with canonical Last.fm tags applied when matched. Callers hold mu.
+func (p *presence) shownTrack(t source.Track, tk string) source.Track {
+	if p.hasTags && p.tagsFor == tk {
+		t.Artist = p.tagArtist
+		t.Artists = []source.ArtistRef{{Name: p.tagArtist}}
+		t.Title = p.tagTitle
+		if p.tagAlbum != "" {
+			t.Album = p.tagAlbum
+		}
+	}
+	return t
+}
+
+// send sends the card with the current start time and starts a cover or tag lookup the card lacks. Callers hold mu.
 func (p *presence) send() {
 	t := p.last.Track
+	tk := trackKey(p.last)
+	if p.tagLooking != tk {
+		p.dropTagLookup()
+	}
+	shown := p.shownTrack(*t, tk)
 	var end time.Time
 	if p.length > 0 {
 		end = p.start.Add(p.length)
 	}
-	fields := template.TrackFields(*t)
+	fields := template.TrackFields(shown)
 	if p.library != "" {
 		fields["library"] = p.library
 	}
@@ -244,7 +275,7 @@ func (p *presence) send() {
 	if p.looking != key {
 		p.dropLookup()
 	}
-	if url := p.known[albumKey(*t, p.fromServer)]; url != "" && (p.imageFor != key || p.image == "") {
+	if url := p.known[albumKey(shown, p.fromServer)]; url != "" && (p.imageFor != key || p.image == "") {
 		p.image, p.imageFor = url, key
 	}
 	p.client.Set(discord.Activity{
@@ -256,13 +287,80 @@ func (p *presence) send() {
 		End:       end,
 		Status:    p.text.Status,
 	})
+	if p.matchTags != nil && p.tagsFor != tk && p.tagLooking != tk {
+		p.tagLooking = tk
+		ctx, cancel := context.WithCancel(context.Background())
+		p.untag = cancel
+		go p.findTags(ctx, tk, *t)
+	}
 	if !p.cover || p.lookup == nil || p.imageFor == key || p.looking == key {
 		return
 	}
 	p.looking = key
 	ctx, cancel := context.WithCancel(context.Background())
 	p.unlook = cancel
-	go p.findCover(ctx, key, *t, p.fromServer)
+	go p.findCover(ctx, key, shown, p.fromServer)
+}
+
+// dropTagLookup cancels an in-flight canonical tag lookup. Callers hold mu.
+func (p *presence) dropTagLookup() {
+	if p.untag != nil {
+		p.untag()
+		p.untag = nil
+	}
+	p.tagLooking = ""
+}
+
+// refreshTags re-evaluates canonical tags for the playing track after scrobble
+// settings change (e.g. toggling Last.fm tag matching for a library).
+func (p *presence) refreshTags() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.dropTagLookup()
+	p.tagsFor = ""
+	p.hasTags = false
+	p.tagArtist, p.tagTitle, p.tagAlbum = "", "", ""
+	if p.client != nil && !p.start.IsZero() {
+		p.send()
+	}
+}
+
+func (p *presence) findTags(wanted context.Context, tk string, t source.Track) {
+	if p.present != nil && !p.present() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if p.tagLooking == tk {
+			p.tagLooking = ""
+		}
+		return
+	}
+	ctx, cancel := context.WithTimeout(wanted, coverLookupWait)
+	artist, title, album, ok := p.matchTags(ctx, t)
+	cancel()
+	if wanted.Err() != nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.tagLooking == tk {
+		p.tagLooking = ""
+	}
+	if trackKey(p.last) != tk {
+		return
+	}
+	p.tagsFor = tk
+	p.hasTags = ok
+	if ok {
+		p.tagArtist, p.tagTitle, p.tagAlbum = artist, title, album
+		if album != "" && t.Album == "" && p.image == "" {
+			p.imageFor = ""
+		}
+	} else {
+		p.tagArtist, p.tagTitle, p.tagAlbum = "", "", ""
+	}
+	if ok && p.client != nil && !p.start.IsZero() {
+		p.send()
+	}
 }
 
 // dropLookup calls off the cover lookup under way, whose song no longer plays. Callers hold mu.
@@ -420,6 +518,12 @@ func init() {
 					return discordCover(ctx, d, t, fromServer)
 				}
 				p.present = discord.Running
+				p.matchTags = func(ctx context.Context, t source.Track) (string, string, string, bool) {
+					if svc := scrobbler.Load(); svc != nil {
+						return svc.MatchTrack(ctx, t)
+					}
+					return "", "", "", false
+				}
 				p.found = func() { d.Bus.Publish(topicDiscordCover, map[string]any{}) }
 				p.libraryName = func(id string) string {
 					ctx, cancel := context.WithTimeout(d.Ctx, time.Second)
@@ -438,11 +542,14 @@ func init() {
 					case player.Position:
 						p.position(v)
 					default:
-						if topic == ipc.TopicSettings {
+						switch topic {
+						case ipc.TopicSettings:
 							p.apply(d.Settings.Get())
+						case scrobble.Topic:
+							p.refreshTags()
 						}
 					}
-				}, ipc.TopicSettings, player.TopicStatus, player.TopicPosition)
+				}, ipc.TopicSettings, scrobble.Topic, player.TopicStatus, player.TopicPosition)
 				return nil
 			},
 			stop: p.close,

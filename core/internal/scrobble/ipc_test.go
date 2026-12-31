@@ -50,6 +50,8 @@ func TestAccountsOverTheSocket(t *testing.T) {
 		{"setLibraryServer", `"library":"srv","enabled":false`, `"result"`},
 		{"setLibraryAccounts", `"library":"srv","enabled":false`, `"result"`},
 		{"setLibraryAccounts", `"library":"none","enabled":false`, ""},
+		{"setLibraryMatch", `"library":"srv","enabled":true`, `"matchLibraries":["srv"]`},
+		{"setLibraryMatch", `"library":"","enabled":true`, `"error"`},
 		{"disconnect", `"service":"listenbrainz"`, `"result"`},
 		{"test", `"service":"listenbrainz"`, `"error"`},
 		{"status", "", `"result"`},

@@ -49,6 +49,8 @@ func Register(r *ipc.Registry, svc func() *Service) {
 			err = s.SetLibraryServer(ipc.Str(p, "library"), params.BoolLoose(p, "enabled"))
 		case "scrobble.setLibraryAccounts":
 			err = s.SetLibraryAccounts(ipc.Str(p, "library"), params.BoolLoose(p, "enabled"))
+		case "scrobble.setLibraryMatch":
+			err = s.SetLibraryMatch(ipc.Str(p, "library"), params.BoolLoose(p, "enabled"))
 		}
 		if err != nil {
 			w.RespondError(req.ID, err.Error())
@@ -68,5 +70,6 @@ func Register(r *ipc.Registry, svc func() *Service) {
 		ipc.MethodSpec{Name: "scrobble.setHearts", Desc: "Send hearts to ListenBrainz or not", Params: []ipc.ParamSpec{ipc.Req("enabled", "true|false")}},
 		ipc.MethodSpec{Name: "scrobble.setLibraryServer", Desc: "Report a source's plays to its own server or not", Params: []ipc.ParamSpec{ipc.Req("library", ""), ipc.Req("enabled", "true|false")}},
 		ipc.MethodSpec{Name: "scrobble.setLibraryAccounts", Desc: "Send a source's plays to the accounts or not", Params: []ipc.ParamSpec{ipc.Req("library", ""), ipc.Req("enabled", "true|false")}},
+		ipc.MethodSpec{Name: "scrobble.setLibraryMatch", Desc: "Match a source's plays to Last.fm's canonical tags before scrobbling", Params: []ipc.ParamSpec{ipc.Req("library", ""), ipc.Req("enabled", "true|false")}},
 	)
 }

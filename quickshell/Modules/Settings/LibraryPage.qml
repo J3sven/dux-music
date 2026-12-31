@@ -94,6 +94,7 @@ Column {
     // the accounts that take plays: signed in and switched on
     readonly property bool listenbrainz: PlayerService.scrobble.listenbrainz?.connected === true && PlayerService.scrobble.listenbrainz?.enabled === true
     readonly property bool lastfm: PlayerService.scrobble.lastfm?.connected === true && PlayerService.scrobble.lastfm?.enabled === true
+    readonly property bool toAccounts: (listenbrainz || lastfm) && (PlayerService.scrobble.noAccountsLibraries ?? []).indexOf(libraryId) < 0
     // signed in to an account, switched on or not
     readonly property bool signedInAccount: PlayerService.scrobble.listenbrainz?.connected === true || PlayerService.scrobble.lastfm?.connected === true
 
@@ -479,8 +480,18 @@ Column {
             searchable: false
             description: !enabled ? (root.signedInAccount ? I18n.tr("Turn on an account on the Scrobbling page first.", "why a library's scrobbling setting is unavailable") : I18n.tr("Sign in on the Scrobbling page first.", "why a library's scrobbling setting is unavailable")) : root.toServer && checked ? I18n.tr("Plays may count twice if the server also scrobbles.", "scrobbling server library row") : ""
             enabled: root.listenbrainz || root.lastfm
-            checked: enabled && (PlayerService.scrobble.noAccountsLibraries ?? []).indexOf(root.libraryId) < 0
+            checked: root.toAccounts
             onToggled: value => PlayerService.setScrobbleLibraryAccounts(root.libraryId, value)
+        }
+
+        SettingsToggleRow {
+            // brand name stays untranslated
+            text: I18n.tr("Match tags on Last.fm", "library scrobbling setting")
+            searchable: false
+            description: enabled ? I18n.tr("Uses the most scrobbled tags; skips unmatched tracks.", "description of the Match tags on Last.fm library setting") : (!root.signedInAccount ? I18n.tr("Sign in on the Scrobbling page first.", "why a library's scrobbling setting is unavailable") : !(root.listenbrainz || root.lastfm) ? I18n.tr("Turn on an account on the Scrobbling page first.", "why a library's scrobbling setting is unavailable") : I18n.tr("Turn on account scrobbling for this source first.", "why Last.fm tag matching for a library is disabled"))
+            enabled: root.toAccounts
+            checked: (PlayerService.scrobble.matchLibraries ?? []).indexOf(root.libraryId) >= 0
+            onToggled: value => PlayerService.setScrobbleLibraryMatch(root.libraryId, value)
         }
     }
 

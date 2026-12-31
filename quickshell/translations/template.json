@@ -4153,7 +4153,7 @@
   {
     "term": "Dux Music",
     "translation": "",
-    "context": "about page hero, app name | app name",
+    "context": "app name",
     "reference": "",
     "comment": ""
   },
@@ -5768,6 +5768,13 @@
     "comment": ""
   },
   {
+    "term": "Match tags on Last.fm",
+    "translation": "",
+    "context": "library scrobbling setting",
+    "reference": "",
+    "comment": ""
+  },
+  {
     "term": "Match timing to the audio",
     "translation": "",
     "context": "lyrics setting",
@@ -5995,6 +6002,13 @@
     "term": "Multiple outputs and the equalizer",
     "translation": "",
     "context": "about page: what the PipeWire tools are used for",
+    "reference": "",
+    "comment": ""
+  },
+  {
+    "term": "Music",
+    "translation": "",
+    "context": "about page hero, app name",
     "reference": "",
     "comment": ""
   },
@@ -10773,6 +10787,13 @@
     "comment": ""
   },
   {
+    "term": "Turn on account scrobbling for this source first.",
+    "translation": "",
+    "context": "why Last.fm tag matching for a library is disabled",
+    "reference": "",
+    "comment": ""
+  },
+  {
     "term": "Turn on an account on the Scrobbling page first.",
     "translation": "",
     "context": "why a library's scrobbling setting is unavailable",
@@ -11028,6 +11049,13 @@
     "term": "Uses the folder name",
     "translation": "",
     "context": "library dialog name placeholder for a local library",
+    "reference": "",
+    "comment": ""
+  },
+  {
+    "term": "Uses the most scrobbled tags; skips unmatched tracks.",
+    "translation": "",
+    "context": "description of the Match tags on Last.fm library setting",
     "reference": "",
     "comment": ""
   },

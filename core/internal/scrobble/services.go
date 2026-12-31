@@ -175,7 +175,14 @@ func sign(params url.Values, secret string) string {
 // refused keys or session (4, 9, 10, 13, 14, 26), which signing in again fixes.
 var lastFMTemporary = map[int]bool{4: true, 8: true, 9: true, 10: true, 11: true, 13: true, 14: true, 16: true, 26: true, 29: true}
 
-const lastFMInvalidParams = 6
+const (
+	lastFMInvalidParams = 6
+	lastFMProRequired   = 33
+)
+
+// errProRequired says Last.fm refused a read/search call because the API key
+// does not belong to a Last.fm Pro account.
+var errProRequired = errors.New("Last.fm API key requires Last.fm Pro")
 
 // lastFMError is an error reply from the API.
 type lastFMError struct {
@@ -185,12 +192,7 @@ type lastFMError struct {
 
 func (e lastFMError) Error() string { return fmt.Sprintf("Last.fm: %s (%d)", e.message, e.code) }
 
-func (f lastFM) call(ctx context.Context, post bool, k lastFMKeys, params url.Values, out any) error {
-	params.Set("api_key", k.key)
-	if k.session != "" {
-		params.Set("sk", k.session)
-	}
-	params.Set("api_sig", sign(params, k.secret))
+func (f lastFM) do(ctx context.Context, post bool, params url.Values, out any) error {
 	params.Set("format", "json")
 	var req *http.Request
 	var err error
@@ -214,6 +216,9 @@ func (f lastFM) call(ctx context.Context, post bool, k lastFMKeys, params url.Va
 		Message string `json:"message"`
 	}
 	if json.Unmarshal(reply, &e) == nil && e.Error != 0 {
+		if e.Error == lastFMProRequired {
+			return errProRequired
+		}
 		err := lastFMError{e.Error, e.Message}
 		if lastFMTemporary[e.Error] {
 			return err
@@ -227,6 +232,21 @@ func (f lastFM) call(ctx context.Context, post bool, k lastFMKeys, params url.Va
 		return json.Unmarshal(reply, out)
 	}
 	return nil
+}
+
+func (f lastFM) call(ctx context.Context, post bool, k lastFMKeys, params url.Values, out any) error {
+	params.Set("api_key", k.key)
+	if k.session != "" {
+		params.Set("sk", k.session)
+	}
+	params.Set("api_sig", sign(params, k.secret))
+	return f.do(ctx, post, params, out)
+}
+
+// read calls an unsigned Last.fm read endpoint such as track.search or track.getInfo.
+func (f lastFM) read(ctx context.Context, apiKey string, params url.Values, out any) error {
+	params.Set("api_key", apiKey)
+	return f.do(ctx, false, params, out)
 }
 
 // token starts the desktop auth flow; the user approves it at authURL.

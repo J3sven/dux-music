@@ -272,3 +272,68 @@ func TestACoverLookupForASongThatNoLongerPlaysIsCancelled(t *testing.T) {
 		})
 	}
 }
+
+func TestDiscordUsesCleanedCanonicalTags(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_RUNTIME_DIR", dir)
+	t.Setenv("TMPDIR", dir)
+	synctest.Test(t, func(t *testing.T) {
+		enabled := true
+		calls := 0
+		p := &presence{matchTags: func(_ context.Context, tr source.Track) (string, string, string, bool) {
+			calls++
+			if !enabled || tr.ID != "1" {
+				return "", "", "", false
+			}
+			return "Bakar", "Hell N Back", "Will You Be My Yellow?", true
+		}}
+		defer p.close()
+		p.apply(settings.Settings{DiscordPresence: true, ServicesSeen: true})
+
+		noisy := &source.Track{Library: "ytm", ID: "1", Artist: "Random Uploads", Title: "Bakar - Hell N Back (Official Video)"}
+		p.status(player.Status{State: player.StatePlaying, Track: noisy})
+		synctest.Wait()
+
+		p.mu.Lock()
+		got := p.shownTrack(*p.last.Track, trackKey(p.last))
+		p.mu.Unlock()
+		assert.Equal(t, "Bakar", got.Artist)
+		assert.Equal(t, "Hell N Back", got.Title)
+		assert.Equal(t, "Will You Be My Yellow?", got.Album)
+		assert.Equal(t, 1, calls)
+
+		// Turning matching off and refreshing restores the raw tags on the active card.
+		enabled = false
+		p.refreshTags()
+		synctest.Wait()
+		p.mu.Lock()
+		got = p.shownTrack(*p.last.Track, trackKey(p.last))
+		p.mu.Unlock()
+		assert.Equal(t, "Random Uploads", got.Artist)
+		assert.Equal(t, "Bakar - Hell N Back (Official Video)", got.Title)
+		assert.Empty(t, got.Album)
+		assert.Equal(t, 2, calls)
+	})
+}
+
+func TestDiscordTagLookupIsCancelledWhenTrackStops(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_RUNTIME_DIR", dir)
+	t.Setenv("TMPDIR", dir)
+	synctest.Test(t, func(t *testing.T) {
+		var first context.Context
+		p := &presence{matchTags: func(ctx context.Context, tr source.Track) (string, string, string, bool) {
+			first = ctx
+			<-ctx.Done()
+			return "", "", "", false
+		}}
+		defer p.close()
+		p.apply(settings.Settings{DiscordPresence: true, ServicesSeen: true})
+		p.status(player.Status{State: player.StatePlaying, Track: &source.Track{Library: "ytm", ID: "1", Title: "Song"}})
+		synctest.Wait()
+		require.NoError(t, first.Err())
+		p.status(player.Status{State: player.StatePaused})
+		synctest.Wait()
+		assert.ErrorIs(t, first.Err(), context.Canceled)
+	})
+}

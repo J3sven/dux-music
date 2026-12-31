@@ -106,12 +106,13 @@ Singleton {
 
     // [{id, name, enabled}] in priority order
     property var lyricsProviders: []
-    // scrobble.status: {listenbrainz, lastfm, lastfmBuiltIn, noServerLibraries, noAccountsLibraries, queued}
+    // scrobble.status: {listenbrainz, lastfm, lastfmBuiltIn, noServerLibraries, noAccountsLibraries, matchLibraries, queued}
     property var scrobble: ({
             "listenbrainz": {},
             "lastfm": {},
             "noServerLibraries": [],
             "noAccountsLibraries": [],
+            "matchLibraries": [],
             "queued": 0
         })
     // marks.fileStatus: {pending, job: {library, done, total, written, failed}, last, waiting, problems: [{path, code, reason, skipped}]}
@@ -402,6 +403,15 @@ Singleton {
             "enabled": enabled
         }, Object.assign({}, scrobble, {
             "noServerLibraries": _withMember(scrobble.noServerLibraries, libraryId, !enabled)
+        }));
+    }
+
+    function setScrobbleLibraryMatch(libraryId, enabled) {
+        _scrobbleSwitch("scrobble.setLibraryMatch", {
+            "library": libraryId,
+            "enabled": enabled
+        }, Object.assign({}, scrobble, {
+            "matchLibraries": _withMember(scrobble.matchLibraries, libraryId, enabled)
         }));
     }
 

@@ -1576,6 +1576,9 @@ Singleton {
     function setScrobbleLibraryServer(libraryId, enabled) {
         SettingsService.setScrobbleLibraryServer(libraryId, enabled);
     }
+    function setScrobbleLibraryMatch(libraryId, enabled) {
+        SettingsService.setScrobbleLibraryMatch(libraryId, enabled);
+    }
     function output(id) {
         return OutputService.output(id);
     }

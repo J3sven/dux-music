@@ -51,6 +51,7 @@ func (s *Service) StartLastFM(ctx context.Context, apiKey, apiSecret string) (st
 	s.mu.Lock()
 	s.fmToken = token
 	s.fmBuiltIn = builtIn
+	s.proDeniedKey = ""
 	s.mu.Unlock()
 	s.publish()
 	return page, nil
@@ -88,6 +89,7 @@ func (s *Service) FinishLastFM(ctx context.Context) error {
 	}
 	s.mu.Lock()
 	s.fmToken = ""
+	s.proDeniedKey = ""
 	s.mu.Unlock()
 	return s.update(func(st *Settings) { st.LastFM = Account{Connected: true, Enabled: true, User: user} })
 }
@@ -101,6 +103,7 @@ func (s *Service) Disconnect(service string) error {
 		id = secretsFM
 		s.mu.Lock()
 		s.fmToken = ""
+		s.proDeniedKey = ""
 		s.mu.Unlock()
 	default:
 		return errService
@@ -182,4 +185,13 @@ func (s *Service) SetLibraryAccounts(id string, on bool) error {
 		return errors.New("library is required")
 	}
 	return s.update(func(st *Settings) { st.NoAccountsLibraries = switchOff(st.NoAccountsLibraries, id, !on) })
+}
+
+// SetLibraryMatch says whether a library's plays are matched to Last.fm's
+// canonical tags before being sent to accounts.
+func (s *Service) SetLibraryMatch(id string, on bool) error {
+	if id == "" {
+		return errors.New("library is required")
+	}
+	return s.update(func(st *Settings) { st.MatchLibraries = switchOff(st.MatchLibraries, id, on) })
 }

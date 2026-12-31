@@ -29,6 +29,9 @@ type Listen struct {
 	Album    string    `json:"album,omitempty"`
 	Duration float64   `json:"duration,omitempty"`
 	PlayedAt time.Time `json:"playedAt"`
+	// Matched says Artist, Title and Album already come from canonical Last.fm
+	// matching, so a queued play retries delivery without looking it up again.
+	Matched bool `json:"matched,omitempty"`
 }
 
 // pending is a play that couldn't be sent. Target is a service name, or
@@ -153,6 +156,19 @@ func (q *queue) replace(with func(pending) []pending) {
 	}
 	q.items = next[max(0, len(next)-maxQueued):]
 	q.saveLocked()
+}
+
+// swap replaces the first matching entry with next and saves.
+func (q *queue) swap(old, next pending) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for i, it := range q.items {
+		if it == old {
+			q.items[i] = next
+			q.saveLocked()
+			return
+		}
+	}
 }
 
 // remove drops the given entries (compared by value) and saves.

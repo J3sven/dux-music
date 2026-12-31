@@ -73,6 +73,9 @@ type Settings struct {
 	LastFM              Account  `json:"lastfm"`
 	NoServerLibraries   []string `json:"noServerLibraries"`
 	NoAccountsLibraries []string `json:"noAccountsLibraries"`
+	// MatchLibraries resolves plays from these libraries to Last.fm's most
+	// scrobbled canonical artist, title and album before sending to accounts.
+	MatchLibraries []string `json:"matchLibraries"`
 }
 
 type Status struct {
@@ -83,10 +86,11 @@ type Status struct {
 }
 
 type Service struct {
-	cfg   Config
-	lb    listenBrainz
-	fm    lastFM
-	queue *queue
+	cfg        Config
+	lb         listenBrainz
+	fm         lastFM
+	queue      *queue
+	matchCache *matchCache
 
 	mu       sync.Mutex
 	settings Settings
@@ -95,6 +99,9 @@ type Service struct {
 	fmToken string // a Last.fm token waiting for the user's approval
 	// fmBuiltIn: fmToken came from the built-in account, not a key in the keyring.
 	fmBuiltIn bool
+	// proDeniedKey remembers a Last.fm API key that returned error 33 (non-Pro)
+	// so read lookups are skipped cleanly until the key changes.
+	proDeniedKey string
 
 	// now is the track last announced as playing; nowPos its position.
 	now    *source.Track
@@ -120,11 +127,12 @@ func New(ctx context.Context, cfg Config) *Service {
 		cfg.LastFMAuthURL = "https://www.last.fm/api/auth/"
 	}
 	s := &Service{
-		cfg:   cfg,
-		ctx:   ctx,
-		lb:    listenBrainz{base: cfg.ListenBrainzURL, version: cfg.Version, http: cfg.HTTP},
-		fm:    lastFM{base: cfg.LastFMURL, authBase: cfg.LastFMAuthURL, http: cfg.HTTP},
-		queue: openQueue(filepath.Join(cfg.StateDir, queueFile)),
+		cfg:        cfg,
+		ctx:        ctx,
+		lb:         listenBrainz{base: cfg.ListenBrainzURL, version: cfg.Version, http: cfg.HTTP},
+		fm:         lastFM{base: cfg.LastFMURL, authBase: cfg.LastFMAuthURL, http: cfg.HTTP},
+		queue:      openQueue(filepath.Join(cfg.StateDir, queueFile)),
+		matchCache: newMatchCache(matchCacheEntries),
 	}
 	s.raw = map[string]json.RawMessage{}
 	if data, err := os.ReadFile(filepath.Join(cfg.ConfigDir, settingsFile)); err == nil {
@@ -175,6 +183,7 @@ func (s *Service) Status() Status {
 	st := Status{Settings: s.settings, LastFMBuiltIn: s.cfg.LastFMKey != "" && s.cfg.LastFMSecret != ""}
 	st.NoServerLibraries = slices.Clone(s.settings.NoServerLibraries)
 	st.NoAccountsLibraries = slices.Clone(s.settings.NoAccountsLibraries)
+	st.MatchLibraries = slices.Clone(s.settings.MatchLibraries)
 	st.LastFM.AwaitingApproval = s.fmToken != ""
 	s.mu.Unlock()
 	if st.NoServerLibraries == nil {
@@ -182,6 +191,9 @@ func (s *Service) Status() Status {
 	}
 	if st.NoAccountsLibraries == nil {
 		st.NoAccountsLibraries = []string{}
+	}
+	if st.MatchLibraries == nil {
+		st.MatchLibraries = []string{}
 	}
 	st.Queued = s.queue.len() - s.queue.count(targetHeart)
 	return st
@@ -195,6 +207,7 @@ func (s *Service) update(fn func(*Settings)) error {
 	next := s.settings
 	next.NoServerLibraries = slices.Clone(s.settings.NoServerLibraries)
 	next.NoAccountsLibraries = slices.Clone(s.settings.NoAccountsLibraries)
+	next.MatchLibraries = slices.Clone(s.settings.MatchLibraries)
 	fn(&next)
 	raw, err := mergeSettings(s.raw, next)
 	var data []byte
@@ -343,6 +356,30 @@ func (s *Service) switchedOff(library, target string) bool {
 	return false
 }
 
+func (s *Service) matchesLibrary(library string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Contains(s.settings.MatchLibraries, library)
+}
+
+func (s *Service) isProDenied(apiKey string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.proDeniedKey != "" && s.proDeniedKey == apiKey
+}
+
+func (s *Service) noteProDenied(apiKey string) {
+	s.mu.Lock()
+	first := s.proDeniedKey != apiKey
+	s.proDeniedKey = apiKey
+	s.mu.Unlock()
+	if first {
+		log.Warnf("Last.fm tag matching skipped: API key requires Last.fm Pro (error 33)")
+	}
+}
+
+const routeLookup = "lastfm-lookup"
+
 func (s *Service) report(t source.Track, nowPlaying bool, at time.Time) {
 	if s.silent(t.Library) || t.Title == "" {
 		return
@@ -365,8 +402,54 @@ func (s *Service) report(t source.Track, nowPlaying bool, at time.Time) {
 // in down already failed this run and are queued without another try.
 func (s *Service) deliver(src source.Source, li Listen, nowPlaying bool, down map[string]bool) {
 	sent, queued := false, false
-	for _, target := range s.targets(src, li.Library) {
-		p := pending{Target: target, Listen: li}
+	targets := s.targets(src, li.Library)
+
+	accountListen := li
+	lookupDone := false
+	lookupFailed := false
+	lookupSkipped := false
+	needMatch := s.matchesLibrary(li.Library) && !li.Matched
+
+	for _, target := range targets {
+		sendLi := li
+		if target != targetLibrary {
+			if needMatch && !lookupDone {
+				lookupDone = true
+				if down != nil && down[routeLookup] {
+					lookupFailed = true
+				} else {
+					resolved, err := s.resolveCanonical(s.ctx, li)
+					switch {
+					case err == nil:
+						accountListen = resolved
+					case nowPlaying:
+						log.Debugf("now playing canonical lookup for %q: %v", li.Title, err)
+						lookupSkipped = true
+					case permanent(err):
+						log.Infof("scrobble of %q skipped: %v", li.Title, err)
+						lookupSkipped = true
+					default:
+						log.Infof("canonical lookup for %q failed, queued: %v", li.Title, err)
+						if down != nil {
+							down[routeLookup] = true
+						}
+						lookupFailed = true
+					}
+				}
+			}
+			if lookupSkipped {
+				continue
+			}
+			if lookupFailed {
+				if !nowPlaying {
+					queued = s.keep(pending{Target: target, Listen: li}) || queued
+				}
+				continue
+			}
+			sendLi = accountListen
+		}
+
+		p := pending{Target: target, Listen: sendLi}
 		held := target == targetLibrary && s.cfg.Libraries.Uncompared(li.Library)
 		if held && nowPlaying {
 			continue
@@ -375,12 +458,12 @@ func (s *Service) deliver(src source.Source, li Listen, nowPlaying bool, down ma
 			queued = s.keep(p) || queued
 			continue
 		}
-		err := s.send(s.ctx, src, target, li, nowPlaying)
+		err := s.send(s.ctx, src, target, sendLi, nowPlaying)
 		switch {
 		case err == nil:
 			sent = true
 			if !nowPlaying {
-				log.Infof("scrobbled %q to %s", li.Title, target)
+				log.Infof("scrobbled %q to %s", sendLi.Title, target)
 			}
 		case nowPlaying:
 			log.Debugf("now playing to %s: %v", target, err)
@@ -565,9 +648,33 @@ func (s *Service) flushQueue() {
 		if down[p.route()] || p.Target == targetLibrary && (s.cfg.Libraries.Uncompared(p.Library) || !s.queue.has(p)) {
 			continue
 		}
-		err := s.send(s.ctx, src, p.Target, p.Listen, false)
+		sendLi := p.Listen
+		if p.Target != targetLibrary && s.matchesLibrary(p.Library) && !p.Matched {
+			if down[routeLookup] {
+				continue
+			}
+			resolved, err := s.resolveCanonical(s.ctx, p.Listen)
+			if err != nil && !permanent(err) {
+				log.Debugf("queued canonical lookup for %q: %v", p.Title, err)
+				down[routeLookup] = true
+				continue
+			}
+			if err != nil {
+				log.Infof("queued scrobble of %q skipped: %v", p.Title, err)
+				if done = append(done, p); len(done) >= 20 {
+					s.queue.remove(done)
+					done, sent = nil, true
+				}
+				continue
+			}
+			sendLi = resolved
+		}
+		err := s.send(s.ctx, src, p.Target, sendLi, false)
 		if err != nil && !permanent(err) {
 			log.Debugf("queued scrobble to %s: %v", p.Target, err)
+			if sendLi.Matched && !p.Matched {
+				s.queue.swap(p, pending{Target: p.Target, Listen: sendLi, Loved: p.Loved})
+			}
 			down[p.route()] = true
 			continue
 		}

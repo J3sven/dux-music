@@ -45,7 +45,7 @@ func (d Dirs) plain() map[string]string {
 var lyricsDirs = []string{"lyrics-chosen", "lyrics-offset"}
 
 // scrobbleKeys are the parts of scrobble.json that aren't about an account.
-var scrobbleKeys = []string{"noServerLibraries", "noAccountsLibraries", "listenbrainzHearts"}
+var scrobbleKeys = []string{"noServerLibraries", "noAccountsLibraries", "matchLibraries", "listenbrainzHearts"}
 
 // readJSON reads a file; a missing one is nil.
 func readJSON(path string, v any) error {
